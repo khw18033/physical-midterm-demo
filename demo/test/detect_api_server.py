@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -89,9 +90,15 @@ BOX_FRAME_IMAGE_KINDS = {
 # navigate_to_target_service.STANDOFF_CM_BY_CLASS["box"] / ROBOT_FORWARD_M_MIN·MAX와 같은 값.
 # 이 서버는 torch 없이 떠야 해서 그 파일을 import하지 않고 값만 옮겨 둔다 -- 바꿀 때 양쪽 다.
 # 2026-11-03 20 -> 10cm -> 0cm(사용자 지시: 10cm로 해도 실제로는 박스 앞 약 30cm에 섰다). 렌즈 ~ 박스 앞면 기준
-BOX_STANDOFF_CM = 0.0
+# 2026-11-04 0 -> 10cm(사용자 지시로 다시 10cm).
+BOX_STANDOFF_CM = 10.0
 ROBOT_FORWARD_M_MIN = 0.05
 ROBOT_FORWARD_M_MAX = 10.0
+# 2026-11-04 yaw 보정: 한 판 안의 yaw 차이(yaw_k − yaw_0)를 실제 회전량으로 쓴다(판을 넘어 견주지는 않는다 --
+# detection-protocol_0914.md §2). 11-03 trace에서 한 칸이 44.5~45.0도라 명목 45도와 칸마다 0~0.5도 어긋났다.
+# 각 프레임의 실제 회전량이 명목 rotation_deg와 이만큼 넘게 다르면 yaw 부호·기준이 우리 가정(오른쪽 +)과
+# 다른 것으로 보고 보정을 하지 않는다 -- 잘못된 yaw로 방향을 통째로 틀기보다 지금 식이 낫다.
+YAW_STEP_TOLERANCE_DEG = 20.0
 
 # 클래스명으로 경로를 조립하므로 경로 탈출(../)과 이상한 문자를 먼저 막는다.
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -407,6 +414,106 @@ def build_box_path():
     return computed, None
 
 
+def _wrap180(deg: float) -> float:
+    return (deg + 180.0) % 360.0 - 180.0
+
+
+def _circular_mean(degs: list[float]) -> float:
+    """원형 평균 -- 0/360 경계를 넘나드는 각도(navigate_to_target_service._bearing_refinement와 같은 식)."""
+    s = sum(math.sin(math.radians(d)) for d in degs)
+    c = sum(math.cos(math.radians(d)) for d in degs)
+    return math.degrees(math.atan2(s, c)) % 360.0
+
+
+def _box_bearing_members(summary: dict, top: dict) -> list[dict]:
+    """방위 평균에 넣을 프레임들 = 수신기가 같은 박스로 묶은 각도 전부(representative_selection.candidates의
+    same_box). 그 기록이 없는 지난 형식의 판이면 대표 한 장만."""
+    cands = (summary.get("representative_selection") or {}).get("candidates")
+    if cands:
+        members = [c for c in cands if c.get("same_box") and c.get("offset_deg") is not None]
+        if members:
+            return members
+    b = top["best"]["bearing"]
+    return [{"rotation_deg": top["rotation_deg"], "offset_deg": b.get("offset_deg"),
+             "bearing_deg": b.get("bearing_deg"), "yaw_deg": top.get("yaw_deg")}]
+
+
+def box_bearing_fusion(members: list[dict]) -> dict:
+    """박스 방위 -- **문과 같은 방식**(2026-11-04 사용자 지시 「문과 동일하게」): 같은 박스가 보인 프레임마다
+    rotation_deg + 화면 오프셋 각도를 구해 가중치 없이 원형 평균한다(navigate_to_target_service._bearing_refinement).
+    문과 다른 점 하나: 문은 검출된 프레임 전부를 쓰지만 박스는 수신기가 같은 박스로 묶은 프레임만 쓴다 --
+    다른 방향의 오탐(v9 백팩 등)이 평균에 섞이면 방향이 엉뚱해진다."""
+    refined = [(m["rotation_deg"] + m["offset_deg"]) % 360.0 for m in members]
+    bearing = _circular_mean(refined)
+    terms = ", ".join(f"{m['rotation_deg']:g}{m['offset_deg']:+.1f}" for m in members)
+    return {
+        "bearing_deg": round(bearing, 2),
+        "frames_used": [m["rotation_deg"] for m in members],
+        "per_frame": [{"rotation_deg": m["rotation_deg"], "offset_deg": m["offset_deg"],
+                       "refined_rotation_deg": round(r, 2)} for m, r in zip(members, refined)],
+        "spread_deg": round(max(abs(_wrap180(r - bearing)) for r in refined) * 2, 2) if len(refined) > 1 else None,
+        "formula": "bearing = circular_mean_i(rotation_deg_i + atan((cx_i − W/2) / f))",
+        "substituted": f"circular_mean({terms}) = {bearing:.1f}",
+    }
+
+
+def box_yaw_correction(summary: dict, members: list[dict]) -> dict:
+    """한 바퀴 돈 뒤의 실제 방향(yaw_end)을 기준으로 회전을 다시 잡는 근거(2026-11-04).
+
+    명목 계산은 「45도 × 8번 = 360도라 처음 방향으로 돌아왔다」고 가정한다. 로봇이 판 안의 yaw를 주면
+      박스 yaw   box_yaw = circular_mean_i(yaw_i + offset_i)    (offset = atan((cx − W/2) / f), 수신기가 잰 값)
+      회전       turn = ((box_yaw − yaw_end + 180) mod 360) − 180
+    로 바꾼다(평균은 box_bearing_fusion과 같은 프레임들). 같은 판 안의 yaw끼리만 빼므로 판마다 옮겨지는 기준점은 상쇄된다.
+    yaw_0(0도 프레임)은 식에 필요 없다 -- 로봇이 0도 사진은 돌기 전에 바로 집어 yaw를 null로 보낸다
+    (로봇 detect_bridge._start_mission, 2026-11-04 확인). 그래서 0도 프레임은 yaw 평균에서 빠진다.
+    yaw 있는 프레임·yaw_end가 없거나 이웃 걸음의 yaw 차이가 명목 45도와 크게 어긋나면 applied:false + reason으로
+    남기고 호출자는 명목 식(스캔 시작 방향 기준)을 그대로 쓴다 -- 값을 지어내지 않는다."""
+    yaw = summary.get("yaw") or {}
+    yaw_end = yaw.get("end_deg")
+    with_yaw = [m for m in members if m.get("yaw_deg") is not None]
+    dropped = [m["rotation_deg"] for m in members if m.get("yaw_deg") is None]
+
+    def skip(reason: str) -> dict:
+        return {"applied": False, "reason": reason, "yaw_end_deg": yaw_end,
+                "yaw_end_skipped": yaw.get("end_skipped")}
+
+    if not with_yaw:
+        if all(r % 360.0 == 0.0 for r in dropped):
+            return skip("박스가 회전 0도 프레임에서만 나왔는데, 로봇이 0도 사진에는 yaw를 싣지 않는다(돌기 전 촬영)")
+        return skip(f"박스가 보인 프레임({', '.join(f'{r:g}' for r in dropped)}도)에 yaw_deg가 없다")
+    if yaw_end is None:
+        return skip(yaw.get("end_skipped") or "한 바퀴 돈 뒤의 yaw가 없다(scan_end에 yaw_end_deg가 실려 오지 않음)")
+    # 이웃 걸음(마지막 프레임 -> 한 바퀴 뒤 포함)의 yaw 차이로 부호·기준이 「오른쪽 +」인지 확인한다.
+    # 기준점이 판마다 옮겨져도 같은 판 안의 차이는 명목 회전과 맞아야 한다.
+    points = sorted(((p["rotation_deg"], p["yaw_deg"]) for p in summary.get("per_rotation") or []
+                     if p.get("yaw_deg") is not None))
+    points.append((360.0, yaw_end))
+    for (rot_a, yaw_a), (rot_b, yaw_b) in zip(points, points[1:]):
+        step_err = _wrap180((yaw_b - yaw_a) - (rot_b - rot_a))
+        if abs(step_err) > YAW_STEP_TOLERANCE_DEG:
+            return skip(f"회전 {rot_a:g}→{rot_b:g}도 사이 yaw 변화가 명목과 {step_err:+.1f}도 달라 "
+                        f"(허용 ±{YAW_STEP_TOLERANCE_DEG:g}) yaw 부호·기준을 믿을 수 없다")
+
+    box_yaw = _circular_mean([m["yaw_deg"] + m["offset_deg"] for m in with_yaw])
+    turn = _wrap180(box_yaw - yaw_end)
+    terms = ", ".join(f"{m['yaw_deg']:.2f}{m['offset_deg']:+.1f}" for m in with_yaw)
+    return {
+        "applied": True, "reason": None,
+        "yaw_end_deg": yaw_end, "yaw_end_source": yaw.get("end_source"),
+        "frames_used": [m["rotation_deg"] for m in with_yaw],
+        # 0도 프레임처럼 yaw가 없어 yaw 평균에서 빠진 각도(명목 방위 평균에는 들어 있다).
+        "frames_dropped_no_yaw": dropped,
+        "per_frame": [{"rotation_deg": m["rotation_deg"], "yaw_deg": m["yaw_deg"], "offset_deg": m["offset_deg"]}
+                      for m in with_yaw],
+        "box_yaw_deg": round(box_yaw, 2),
+        "turn_amount_signed": round(turn, 2),
+        "bearing_formula": "box_yaw = circular_mean_i(yaw_i + atan((cx_i − W/2) / f))",
+        "bearing_substituted": f"circular_mean({terms}) = {box_yaw:.1f}",
+        "turn_formula": "turn_amount_signed = ((box_yaw − yaw_end + 180) mod 360) − 180",
+        "turn_substituted": f"(({box_yaw:.1f} − {yaw_end:.2f} + 180) mod 360) − 180 = {turn:.1f}",
+    }
+
+
 def box_path_from_summary(summary: dict) -> dict:
     """박스 편 경로 계산 -- **도면 없이 박스 관측만으로**(navigate_to_target_service._door_relative_path와
     같은 식·같은 모양). 관제 웹은 `path_mode: "map"`을 거부하므로 `door_relative`로 낸다.
@@ -415,7 +522,12 @@ def box_path_from_summary(summary: dict) -> dict:
       회전   turn_amount_signed = ((bearing + 180) mod 360) − 180   (스캔 시작 방향 기준, 오른쪽 +)
       직진   forward_distance_cm = distance_cm − standoff_cm(box)
 
-    대표 각도는 수신기가 정한 scan_summary.best_overall(가장 높은 score)을 따른다.
+    bearing은 같은 박스가 보인 프레임 전부의 원형 평균(box_bearing_fusion, 문과 같은 방식)이고, 거리는 대표 프레임 한 장이다.
+    판 안의 yaw(박스가 보인 프레임·한 바퀴 뒤)가 있으면 회전은 box_yaw_correction의 식으로 바꿔
+    「한 바퀴 돈 뒤 실제로 보고 있는 방향」 기준이 된다(2026-11-04). 없으면 위 식 그대로다.
+
+    대표 각도는 수신기가 정한 scan_summary.best_overall을 따른다(2026-11-04~: 점수 최고로 박스를 정하고, 같은 박스 중
+    화면 중앙에 가장 가까운 각도 -- mqtt_box_receiver._pick_representative).
     경로를 못 내면 ok:false + reason(창구는 404가 아니라 200) -- 「못 구하면 정직하게 실패」 원칙이고,
     404면 웹이 계속 기다린다."""
 
@@ -438,11 +550,21 @@ def box_path_from_summary(summary: dict) -> dict:
         return fail(f"회전 {top['rotation_deg']:g}도에서 박스를 찾았지만 거리를 못 구했다 -- "
                     f"{best.get('reason') or '사유 미기록'}. 방향은 알지만 얼마나 갈지 모른다")
     bearing_ev = best.get("bearing") or {}
-    bearing = bearing_ev.get("bearing_deg")
-    if bearing is None:
+    if bearing_ev.get("offset_deg") is None:
         return fail(f"회전 {top['rotation_deg']:g}도 박스의 방위가 기록돼 있지 않다")
 
-    turn_amount_signed = (bearing + 180.0) % 360.0 - 180.0
+    # 방위는 같은 박스가 보인 프레임 전부의 원형 평균(문과 같은 방식), 거리는 대표(가장 중앙) 프레임 한 장 --
+    # 가장자리 프레임은 어안 때문에 박스가 눌려 보여 거리가 멀게 나오므로 거리는 섞지 않는다.
+    members = _box_bearing_members(summary, top)
+    fusion = box_bearing_fusion(members)
+    bearing = fusion["bearing_deg"]
+    yaw_correction = box_yaw_correction(summary, members)
+    if yaw_correction["applied"]:
+        turn_amount_signed = yaw_correction["turn_amount_signed"]
+        reference_words = "한 바퀴 돈 뒤 실제 방향(yaw) 기준"
+    else:
+        turn_amount_signed = (bearing + 180.0) % 360.0 - 180.0
+        reference_words = "스캔 시작 방향 기준"
     turn_direction = "왼쪽(반시계)" if turn_amount_signed < 0 else "오른쪽(시계)"
     turn_amount_deg = abs(turn_amount_signed)
     standoff_cm = BOX_STANDOFF_CM
@@ -454,22 +576,25 @@ def box_path_from_summary(summary: dict) -> dict:
         "move_forward": {"distance_m": round(forward_distance_m, 3)},
         "distance_m_in_range": distance_in_range,
         "accepted_range_m": [ROBOT_FORWARD_M_MIN, ROBOT_FORWARD_M_MAX],
-        "note": "turn.deg는 오른쪽이 +(왼쪽이 음수), 스캔 시작 방향 기준. "
+        "note": f"turn.deg는 오른쪽이 +(왼쪽이 음수), {reference_words}. "
                 "move_forward.distance_m에는 standoff가 이미 반영돼 있다 -- 또 빼지 말 것.",
     }
     if not distance_in_range:
         robot_command["warning"] = (f"전진 거리 {forward_distance_m:.3f}m가 로봇이 받는 범위"
                                     f"({ROBOT_FORWARD_M_MIN}~{ROBOT_FORWARD_M_MAX}m)를 벗어난다 -- 그대로 보내면 안 된다")
 
+    # 관제 웹이 네 줄로 그리므로 단계 수는 그대로 두고, yaw 보정이 걸리면 1·2단계의 식만 바꾼다.
+    if yaw_correction["applied"]:
+        step1 = {"formula": yaw_correction["bearing_formula"], "substituted": yaw_correction["bearing_substituted"]}
+        step2 = {"formula": yaw_correction["turn_formula"],
+                 "substituted": f"{yaw_correction['turn_substituted']} ({turn_direction})"}
+    else:
+        step1 = {"formula": fusion["formula"], "substituted": fusion["substituted"]}
+        step2 = {"formula": "turn_amount_signed = ((box_bearing_deg + 180) mod 360) - 180",
+                 "substituted": f"(({bearing:.1f} + 180) mod 360) - 180 = {turn_amount_signed:.1f} ({turn_direction})"}
     path_calculation = {
-        "step1_box_bearing": {
-            "formula": bearing_ev.get("formula", "bearing = rotation_deg + atan((cx − W/2) / f)"),
-            "substituted": bearing_ev.get("substituted", f"bearing = {bearing:.1f}"),
-        },
-        "step2_turn_amount": {
-            "formula": "turn_amount_signed = ((box_bearing_deg + 180) mod 360) - 180",
-            "substituted": f"(({bearing:.1f} + 180) mod 360) - 180 = {turn_amount_signed:.1f} ({turn_direction})",
-        },
+        "step1_box_bearing": step1,
+        "step2_turn_amount": step2,
         "step3_box_distance": {
             "formula": best.get("formula", "distance_cm = k / h_px − c"),
             "substituted": best.get("substituted", f"{distance:.1f}"),
@@ -504,6 +629,9 @@ def box_path_from_summary(summary: dict) -> dict:
         "goal_cm": None,
         "path_calculation": path_calculation,
         "bearing_note": bearing_ev.get("note"),
+        "bearing_fusion": fusion,
+        "yaw_correction_applied": yaw_correction["applied"],
+        "yaw_correction": yaw_correction,
         "distance_fit": summary.get("distance_fit"),
     }
 

@@ -45,7 +45,7 @@ mqtt 쪽만의 전제 셋 — 규약의 authoritative 출처는 로봇 쪽에서
 - **판(scan round) 단위로 돈다.** `zoneA/robot/go1-001/scan`의 `scan_start`/`scan_end`와 `mission_id`가 경계고, `zoneA/robot/go1-001/frame`이 방향마다 1건씩 온다(QoS 1, JSON + base64 `image` + `rotation_deg`). 새 판이 시작되면 `ScanSession.start()`가 이전 판 산출물을 지우고 탐지 누적·depth 캐시를 초기화한다 — 안 지우면 버린 판의 결과가 관제 웹 화면에 남는다. scan 이벤트가 유실돼도 프레임 수를 채우면 끝낸다.
 - **중복 그림이 섞인 판은 통째로 버린다.** Go1 카메라는 얼어붙어도 계속 내보내서 그림만 멈춘다. 로봇이 `duplicate_of_prev`를 붙여 주고, 우리도 판 안의 sha1을 따로 모아 건너뛴 중복까지 잡는다(로봇은 직전 한 장하고만 견준다). 같은 사진 8장을 8방향으로 오해하면 문 방향이 통째로 틀어지므로 **이 검사를 완화하면 안 된다.**
 
-`yaw_deg`는 판마다 기준점이 옮겨져서 방향 계산에 쓸 수 없다 — 그래서 `ROTATION_KEYS`에서 일부러 뺐다. 각도는 언제나 `rotation_deg`다.
+`yaw_deg`는 판마다 기준점이 옮겨져서 방향 계산에 쓸 수 없다 — 그래서 `ROTATION_KEYS`에서 일부러 뺐다. 각도는 언제나 `rotation_deg`다. 예외는 박스 경로의 회전 보정(2026-11-04): **같은 판 안의** `yaw_k`와 scan_end의 `yaw_end_deg`(한 바퀴 뒤)끼리만 빼서 `turn = box_yaw − yaw_end`로 잡는다(`detect_api_server.box_yaw_correction`). 0도 프레임은 로봇이 yaw를 null로 보내고, 수신기는 8장째에서 판을 마감하므로 뒤늦은 scan_end에서 요약·경로를 다시 쓴다.
 
 흐름: 명령 수신 → 프레임 8장 → **마지막 프레임 직후 명령 종류와 무관하게 항상 `navigator.localize()` 먼저 실행** → 그 다음에야 go-to-class 처리. “로봇은 어떤 명령이든 먼저 한 바퀴 돌아 자기 위치를 추정한다”는 설계가 여기 분기 구조로 표현돼 있다.
 
@@ -70,7 +70,7 @@ mqtt 쪽만의 전제 셋 — 규약의 authoritative 출처는 로봇 쪽에서
 ### 4. `detect_api_server.py` — 관제 웹이 가져가는 출력 창구
 `try1/`을 **읽기만** 하는 얇은 어댑터다. 표준 라이브러리만 쓰므로 ML 환경 없이도(파이프라인이 죽어도) 뜬다. 밀어 주지 않고 열어만 두며(브라우저는 수신을 못 한다), 매 요청마다 디스크를 다시 훑어서 각도가 끝날 때마다 배열이 하나씩 느는 모양이 된다 — **캐시하지 말 것.**
 
-예외로 **`target=box`만은 `try_box/`(`mqtt_box_receiver.py` 산출물)를 읽어** 같은 모양으로 바꿔 낸다(2026-11-02, `--box-run-dir`). 박스 경로는 도면 없이 박스 방위·거리로만 내는 `path_mode: "door_relative"`이고, 못 내면 200 + `ok:false` + `reason`이다. standoff(`BOX_STANDOFF_CM`=0, 2026-11-03~)와 로봇 전진 범위는 torch import를 피하려고 `navigate_to_target_service`의 값을 복사해 둔 것이라 한쪽만 고치면 어긋난다. 박스 판단 근거(2026-11-02, `박스판단근거_가시화계획_261102.md`): 수신기가 검출마다 `gates`(score/ground/shape(2026-11-03~)/height/calibration_range, `words` 포함)와 `rejected_candidates`·`rejected_by_gates`(판정 관문 ground_gate에 떨어진 검출, 2026-11-02 오후~)를 남기고, 판 끝에 **API 서버의 `box_path_from_summary()`를 import해** `try_box/navigation/evidence.json`을 쓴다 — 경로 계산은 그 함수 하나뿐이니 둘로 나누지 말 것. `navigation/`에도 `evidence.json`이 있으므로 `try_box/` 하위 폴더를 훑을 때 프레임 폴더로 착각하지 않게 거른다.
+예외로 **`target=box`만은 `try_box/`(`mqtt_box_receiver.py` 산출물)를 읽어** 같은 모양으로 바꿔 낸다(2026-11-02, `--box-run-dir`). 박스 경로는 도면 없이 박스 방위·거리로만 내는 `path_mode: "door_relative"`이고(2026-11-04~: 방위는 문처럼 같은 박스가 보인 각도 전부의 원형 평균 `box_bearing_fusion`, 거리는 그중 화면 중앙에 가장 가까운 대표 한 장 — 가장자리는 어안 때문에 거리가 멀게 나온다), 못 내면 200 + `ok:false` + `reason`이다. standoff(`BOX_STANDOFF_CM`=10, 2026-11-04~)와 로봇 전진 범위는 torch import를 피하려고 `navigate_to_target_service`의 값을 복사해 둔 것이라 한쪽만 고치면 어긋난다. 박스 판단 근거(2026-11-02, `박스판단근거_가시화계획_261102.md`): 수신기가 검출마다 `gates`(score/ground/shape(2026-11-03~)/height/calibration_range, `words` 포함)와 `rejected_candidates`·`rejected_by_gates`(판정 관문 ground_gate에 떨어진 검출, 2026-11-02 오후~)를 남기고, 판 끝에 **API 서버의 `box_path_from_summary()`를 import해** `try_box/navigation/evidence.json`을 쓴다 — 경로 계산은 그 함수 하나뿐이니 둘로 나누지 말 것. `navigation/`에도 `evidence.json`이 있으므로 `try_box/` 하위 폴더를 훑을 때 프레임 폴더로 착각하지 않게 거른다.
 
 **응답 모양의 authoritative 출처는 `탐지_연동스키마_260912.md` §1이다.** 내부 `evidence.json`과 모양이 다른 곳이 있으니(아래) 이 문서를 먼저 보고 맞춘다.
 

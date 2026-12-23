@@ -42,6 +42,9 @@ h_px는 테두리 crop(237×241) 좌표에서 잰 박스 높이(앞면 39cm)다.
 규약에서 지키는 것(mqtt_stream_receiver.py와 같다 -- 완화하지 말 것):
 - `duplicate_of_prev`가 붙었거나 판 안에서 sha1이 겹친 프레임이 있으면 그 판의 요약은 "버림"으로 낸다.
 - 각도는 `rotation_deg`만 쓴다(`yaw_deg`는 판마다 기준점이 옮겨진다).
+  단 2026-11-04부터 **한 판 안의** yaw 차이는 경로 회전 보정 근거로 남긴다: 프레임별 `yaw_deg`와 scan_end의
+  한 바퀴 뒤 yaw를 scan_summary.json `yaw`에 적고, 보정 계산은 detect_api_server.box_yaw_correction이 한다.
+  8장을 채우면 scan_end 전에 판을 마감하므로, 뒤늦게 온 scan_end에 yaw가 있으면 요약·경로를 다시 쓴다.
 
 실행:
     python mqtt_box_receiver.py                              # 로봇 실연동 (기본 run = yolov8n_graybox_v9)
@@ -75,6 +78,13 @@ RUN_DIR = Path(__file__).resolve().parent / "try_box"
 INCOMING_DIR = RUN_DIR / "incoming"
 SUMMARY_PATH = RUN_DIR / "scan_summary.json"
 NAV_DIR = RUN_DIR / "navigation"   # 판이 끝나면 경로 근거(detect_api_server.box_path_from_summary)를 여기 남긴다
+# scan_end에서 「한 바퀴 돈 뒤의 yaw」를 찾아볼 키. 규약(detection-protocol_0914.md §3)에 아직 없는 필드라
+# 로봇 쪽에 yaw_end_deg로 요청할 것(2026-11-04) -- 이름이 달라도 받아 내려고 비슷한 이름을 같이 본다.
+SCAN_END_YAW_KEYS = ["yaw_end_deg", "final_yaw_deg", "yaw_deg"]
+# 대표 각도 선택(_pick_representative): 점수 최고 박스와 방위가 이 안이면 이웃 각도에서 본 같은 박스로 본다.
+# 회전 간격 45°의 이웃 프레임에서 같은 박스는 방위가 거의 같아야 하지만, 가장자리 쪽 방위가 핀홀 식 때문에
+# 틀어지는 만큼(미검증 -- 그래서 이 규칙을 만든 것) 여유를 둔다. 45°보다 작아야 옆 방향의 다른 물체를 안 묶는다.
+SAME_BOX_BEARING_TOL_DEG = 30.0
 
 # class_finder_service / navigate_to_target_service의 BORDER_CROP_BOX, 학습·계수 맞춤(fit_distance_gt.py)과 같은 값.
 BORDER_CROP_BOX = (114, 80, 351, 321)
@@ -450,6 +460,7 @@ class BoxScanSession:
         self.digests: set[str] = set()
         self.active = False
         self.finished = False
+        self.summary: dict | None = None
 
     def start(self, mission_id: str | None, expected: int | None) -> None:
         self.mission_id = mission_id
@@ -459,6 +470,7 @@ class BoxScanSession:
         self.digests = set()
         self.active = True
         self.finished = False
+        self.summary = None
         removed = _clear_previous_run()
         if removed:
             print(f"[scan] 이전 판 산출물 정리: {', '.join(removed)}")
@@ -492,6 +504,7 @@ class BoxScanSession:
 
         path = _materialize(parsed)
         ev = self.detector.on_frame(path, parsed.rotation_deg)
+        ev["yaw_deg"] = parsed.yaw_deg  # 방향 계산엔 안 쓴다 -- 요약의 yaw 보정 근거로만
         self.results.append(ev)
         if ev["detections"]:
             best = ev["detections"][0]
@@ -504,7 +517,33 @@ class BoxScanSession:
         if len(self.results) >= self.expected and not self.finished:
             self.finish(outcome="SUCCEEDED", frames_sent=len(self.results), by="프레임 수 충족")
 
-    def finish(self, outcome: str | None, frames_sent: int | None, by: str) -> None:
+    def on_scan_end(self, event: ScanEvent) -> None:
+        """scan_end 처리. 8장을 채워 이미 마감한 판이면 한 바퀴 뒤 yaw만 받아 요약·경로를 다시 쓴다."""
+        yaw_end, key = _scan_end_yaw(event.raw)
+        if not self.finished:
+            self.finish(outcome=event.outcome, frames_sent=event.frames_sent, by="scan_end 수신",
+                        yaw_end=yaw_end, yaw_end_key=key)
+            return
+        if self.summary is None or (event.mission_id and self.mission_id and event.mission_id != self.mission_id):
+            print(f"[scan] 이미 끝난 판과 다른 mission_id의 scan_end({event.mission_id}) -- 무시")
+            return
+        if yaw_end is None:
+            print("[scan] scan_end 수신 -- 한 바퀴 뒤 yaw가 실려 오지 않아 경로는 스캔 시작 방향 기준 그대로")
+            return
+        # 로봇은 중단된 판에도 「마지막으로 받은 걸음의 yaw」를 싣는다(로봇 detect_bridge, 2026-11-04) --
+        # 한 바퀴 뒤 값이 아니므로 SUCCEEDED일 때만 쓴다.
+        if not event.outcome or event.outcome.upper() != "SUCCEEDED":
+            self.summary["yaw"]["end_skipped"] = (f"scan_end outcome {event.outcome} -- yaw_end_deg {yaw_end:g}는 "
+                                                  f"한 바퀴 뒤 값이 아니라 쓰지 않는다")
+            print(f"[scan] ✗ {self.summary['yaw']['end_skipped']}")
+            self._write_outputs()
+            return
+        self.summary["yaw"].update(end_deg=yaw_end, end_source=f"scan_end.{key}")
+        print(f"[scan] scan_end의 한 바퀴 뒤 yaw {yaw_end:g}도 -- 요약·경로를 다시 쓴다")
+        self._write_outputs()
+
+    def finish(self, outcome: str | None, frames_sent: int | None, by: str,
+               yaw_end: float | None = None, yaw_end_key: str | None = None) -> None:
         if self.finished:
             return
         self.finished = True
@@ -524,8 +563,14 @@ class BoxScanSession:
                    "problems": problems, "rejected_frames": self.rejected,
                    "detector": {"run": self.detector.run, "conf": self.detector.conf},
                    "distance_fit": self.detector.fit_source,
+                   # 한 판 안의 yaw(2026-11-04). start = 회전 0도 프레임(로봇이 보통 null로 보낸다 -- 참고용),
+                   # end = 한 바퀴 돈 뒤(scan_end). 보정 식은 yaw_k와 end만 쓴다(detect_api_server.box_yaw_correction).
+                   "yaw": {"start_deg": next((ev.get("yaw_deg") for ev in self.results
+                                              if ev["rotation_deg"] % 360.0 == 0.0), None),
+                           "end_deg": yaw_end,
+                           "end_source": f"scan_end.{yaw_end_key}" if yaw_end is not None else None},
                    "per_rotation": [{"rotation_deg": ev["rotation_deg"], "frame": ev["frame"],
-                                     "found": ev["found"],
+                                     "found": ev["found"], "yaw_deg": ev.get("yaw_deg"),
                                      "best": ev["detections"][0] if ev["detections"] else None}
                                     for ev in self.results]}
         if problems:
@@ -535,17 +580,24 @@ class BoxScanSession:
         else:
             found = [p for p in summary["per_rotation"] if p["best"] is not None]
             if found:
-                top = max(found, key=lambda p: p["best"]["score"])
+                top, selection = _pick_representative(found)
                 summary["best_overall"] = top
+                summary["representative_selection"] = selection
                 b = top["best"]
                 dist = f"{b['distance_cm']}cm" if b["distance_cm"] is not None else f"거리 없음({b['reason']})"
                 print(f"\n[scan] ✓ {len(self.results)}프레임 정상 종료 ({by}) -- 박스가 보인 방향 "
-                      f"{len(found)}/{len(self.results)}, 가장 확실한 것: 회전 {top['rotation_deg']:g}도 "
-                      f"점수 {b['score']} {dist} 방위 {b['bearing']['bearing_deg']}도")
+                      f"{len(found)}/{len(self.results)}, 대표: 회전 {top['rotation_deg']:g}도 "
+                      f"점수 {b['score']} {dist} 방위 {b['bearing']['bearing_deg']}도 "
+                      f"(화면 중앙에서 {b['bearing']['offset_deg']:+g}도) -- {selection['words']}")
             else:
                 summary["best_overall"] = None
                 summary["reason"] = "모든 방향에서 박스를 못 찾았다"
                 print(f"\n[scan] ✓ {len(self.results)}프레임 정상 종료 ({by}) -- 박스를 못 찾았다")
+        self.summary = summary
+        self._write_outputs()
+
+    def _write_outputs(self) -> None:
+        summary = self.summary
         RUN_DIR.mkdir(parents=True, exist_ok=True)
         SUMMARY_PATH.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"[scan] 저장: {SUMMARY_PATH}")
@@ -557,11 +609,67 @@ class BoxScanSession:
         (NAV_DIR / "evidence.json").write_text(json.dumps(nav, ensure_ascii=False, indent=2), encoding="utf-8")
         if nav["ok"]:
             warn = f" ⚠ {nav['robot_command']['warning']}" if "warning" in nav["robot_command"] else ""
+            yaw_words = ("yaw 보정" if nav["yaw_correction_applied"]
+                         else f"yaw 보정 안 함: {nav['yaw_correction']['reason']}")
             print(f"[path] {nav['turn_instruction']} -> {nav['forward_distance_cm']}cm 직진 "
-                  f"(standoff {nav['standoff_cm']:g}cm){warn}")
+                  f"(standoff {nav['standoff_cm']:g}cm, {yaw_words}){warn}")
         else:
             print(f"[path] 경로 없음 -- {nav['reason']}")
         print(f"[path] 저장: {NAV_DIR / 'evidence.json'}\n")
+
+
+def _pick_representative(found: list[dict]) -> tuple[dict, dict]:
+    """경로의 대표 각도(거리를 재는 한 장)와 방위를 평균할 같은 박스 각도들을 정한다(2026-11-04).
+
+    ① 점수 최고 검출로 **어느 박스인지** 정한다 -- 오탐(v9 백팩 0.40 등)보다 진짜 박스가 점수가 높다는 기존 근거.
+    ② 그 박스와 방위가 SAME_BOX_BEARING_TOL_DEG 안인 검출(= 이웃 각도에서 본 같은 박스) 중 **화면 중앙에 가장 가까운**
+       것을 대표로 쓴다. 방위·거리 식이 핀홀이라 어안 가장자리에서 틀어지는데(실측 검증은 화면 중앙뿐),
+       crop 가로 시야(~80°)가 회전 간격(45°)보다 넓어 어떤 박스든 중앙 ±22.5° 안에 들어오는 프레임이 있다.
+    거리를 못 잰 검출은 거리를 잰 것이 하나라도 있으면 뒤로 민다(경로가 ok:false가 되지 않게)."""
+    by_score = max(found, key=lambda p: p["best"]["score"])
+    anchor = by_score["best"]["bearing"]["bearing_deg"]
+
+    def gap(p):
+        return abs((p["best"]["bearing"]["bearing_deg"] - anchor + 180.0) % 360.0 - 180.0)
+
+    same_box = [p for p in found if gap(p) <= SAME_BOX_BEARING_TOL_DEG]
+    chosen = min(same_box, key=lambda p: (p["best"]["distance_cm"] is None, abs(p["best"]["bearing"]["offset_deg"])))
+    centered = min(same_box, key=lambda p: abs(p["best"]["bearing"]["offset_deg"]))
+    if chosen is not centered:
+        words = (f"회전 {centered['rotation_deg']:g}도가 더 중앙이지만 거리를 못 재서"
+                 f"({centered['best'].get('reason') or '사유 미기록'}) 회전 {chosen['rotation_deg']:g}도를 쓴다")
+    elif chosen is by_score:
+        words = "점수 최고 검출이 이미 화면 중앙에 가장 가깝다"
+    else:
+        words = (f"점수 최고는 회전 {by_score['rotation_deg']:g}도(중앙에서 "
+                 f"{by_score['best']['bearing']['offset_deg']:+g}도)지만, 같은 박스를 더 중앙에서 본 "
+                 f"회전 {chosen['rotation_deg']:g}도를 쓴다")
+    selection = {
+        "rule": "점수 최고로 박스를 정하고, 방위 ±{:g}도 안의 같은 박스 중 |offset_deg| 최소".format(SAME_BOX_BEARING_TOL_DEG),
+        "by_score_rotation_deg": by_score["rotation_deg"],
+        "chosen_rotation_deg": chosen["rotation_deg"],
+        "same_box_tol_deg": SAME_BOX_BEARING_TOL_DEG,
+        "candidates": [{"rotation_deg": p["rotation_deg"], "score": p["best"]["score"],
+                        "bearing_deg": p["best"]["bearing"]["bearing_deg"],
+                        "offset_deg": p["best"]["bearing"]["offset_deg"],
+                        "distance_cm": p["best"]["distance_cm"], "yaw_deg": p.get("yaw_deg"),
+                        # same_box인 각도 전부가 경로 방위의 원형 평균에 들어간다(detect_api_server.box_bearing_fusion).
+                        "same_box": any(p is q for q in same_box)} for p in found],
+        "words": words,
+    }
+    return chosen, selection
+
+
+def _scan_end_yaw(raw: dict) -> tuple[float | None, str | None]:
+    for key in SCAN_END_YAW_KEYS:
+        value = raw.get(key)
+        if value is None:
+            continue
+        try:
+            return float(value), key
+        except (TypeError, ValueError):
+            continue
+    return None, None
 
 
 def _materialize(parsed: ParsedFrame) -> Path:
@@ -658,7 +766,7 @@ def main() -> None:
                     if item.event == "scan_start":
                         session.start(item.mission_id, item.expected_frames)
                     else:
-                        session.finish(outcome=item.outcome, frames_sent=item.frames_sent, by="scan_end 수신")
+                        session.on_scan_end(item)
                     continue
                 session.add_frame(item)
             except Exception as exc:  # noqa: BLE001 -- 한 건의 실패가 수신기를 끝내면 안 된다

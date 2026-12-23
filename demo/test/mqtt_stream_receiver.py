@@ -101,6 +101,9 @@ class ParsedFrame:
     duplicate_of_prev: bool = False
     sha1: str | None = None
     size_wh: tuple | None = None
+    # 2026-11-04: 로봇이 보고한 yaw. **방향 계산(rotation_deg)에는 쓰지 않는다** -- 박스 수신기가 한 판 안의
+    # 실제 회전량(yaw_k − yaw_0)을 근거로 남기는 데만 쓴다(detect_api_server.box_yaw_correction).
+    yaw_deg: float | None = None
 
 
 @dataclass
@@ -197,6 +200,7 @@ def parse_frame_message(topic: str, raw: bytes, arrival_index: int) -> ParsedFra
     duplicate = False
     sha1 = None
     size_wh = None
+    yaw_deg = None
 
     if _looks_like_image(raw):
         image_bytes = raw
@@ -233,6 +237,10 @@ def parse_frame_message(topic: str, raw: bytes, arrival_index: int) -> ParsedFra
         sha1 = obj.get("sha1")
         if obj.get("width") and obj.get("height"):
             size_wh = (int(obj["width"]), int(obj["height"]))
+        try:
+            yaw_deg = float(obj["yaw_deg"]) if obj.get("yaw_deg") is not None else None
+        except (TypeError, ValueError):
+            yaw_deg = None
 
     if rotation is None:
         rotation = _rotation_from_topic(topic)
@@ -253,7 +261,7 @@ def parse_frame_message(topic: str, raw: bytes, arrival_index: int) -> ParsedFra
 
     return ParsedFrame(image=image_bytes, rotation_deg=rotation, rotation_source=rotation_source,
                        index=index, name=name, mission_id=mission_id,
-                       duplicate_of_prev=duplicate, sha1=sha1, size_wh=size_wh)
+                       duplicate_of_prev=duplicate, sha1=sha1, size_wh=size_wh, yaw_deg=yaw_deg)
 
 
 # ────────────────────────── 판(scan round) 관리 ──────────────────────────
